@@ -139,6 +139,7 @@ router.get('/user/:user_id', async (req, res) => {
     { data: withdrawals },
     { data: referralRecord },
     { data: bankCardData },
+    { data: redemptions },  
   ] = await Promise.all([
     supabase.from('users').select('id, name, email, referral_code, bonus_balance, created_at').eq('id', user_id).single(),
     supabase.from('deposits').select('*').eq('user_id', user_id).order('created_at', { ascending: false }),
@@ -146,6 +147,7 @@ router.get('/user/:user_id', async (req, res) => {
     supabase.from('withdrawals').select('*').eq('user_id', user_id).order('created_at', { ascending: false }),
     supabase.from('referrals').select('referred_by, bonus_amount, bonus_paid, created_at').eq('user_id', user_id).maybeSingle(),
     supabase.from('bank_cards').select('*').eq('user_id', user_id).maybeSingle(),
+    supabase.from('bonus_redemptions').select('amount, redeemed_at').eq('user_id', user_id).order('redeemed_at', { ascending: false }),  // ✅ ADD THIS
   ]);
 
   if (!user) return res.json({ success: false, message: 'User not found' });
@@ -181,6 +183,7 @@ router.get('/user/:user_id', async (req, res) => {
     deposits:    deposits    || [],
     exchanges:   exchanges   || [],
     withdrawals: withdrawals || [],
+    redemptions: redemptions || [],
     referral_info: {
       referred_by_name: referrerName,
       referred_by_id:   referralRecord ? referralRecord.referred_by : null,
@@ -415,8 +418,7 @@ async function exportData(type, res) {
       sheet.columns = [
         { header: 'Name',           key: 'user_name',      width: 20 },
         { header: 'User ID',        key: 'user_id',        width: 38 },
-        { header: 'Email',          key: 'email',          width: 30 },
-        { header: 'Bank',           key: 'account_name',   width: 22 },
+        { header: 'Account Holder', key: 'account_name',   width: 22 },
         { header: 'Account No.',    key: 'account_number', width: 22 },
         { header: 'IFSC Code',      key: 'ifsc_code',      width: 14 },
         { header: 'Order Amt INR',  key: 'amount_to',      width: 16 },
@@ -427,14 +429,12 @@ async function exportData(type, res) {
         sheet.addRow({
           user_name:      u.name  || '',
           user_id:        e.user_id || '',
-          email:          u.email || '',
           account_name:   e.account_name   ? (() => { try { return decrypt(e.account_name);   } catch { return e.account_name;   } })() : '',
           account_number: e.account_number ? (() => { try { return decrypt(e.account_number); } catch { return e.account_number; } })() : '',
-          ifsc_code:      e.ifsc_code  || '',
-          amount_to:      e.amount_to  || '',
+          ifsc_code:      e.ifsc_code || '',
+          amount_to:      e.amount_to || '',
         });
       });
-
     } else {
       // withdrawals
       sheet.columns = [

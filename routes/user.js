@@ -3,11 +3,12 @@ const router   = express.Router();
 const supabase = require('../supabase');
 const { encrypt, decrypt } = require('../encryption');
 const authMiddleware = require('../middleware/auth');
+const { createNotification } = require('../helpers'); 
 
 router.get('/app-version', (req, res) => {
   res.json({
     success:        true,
-    latest_version: '1.0.3',
+    latest_version: '1.0.4',
     download_url:   'https://dinero-beta.vercel.app/DineroStakes.apk',
     update_message: 'A new version is available. Please download and install to continue using the app.'
   });
@@ -42,30 +43,82 @@ router.get('/user-profile/:user_id', authMiddleware, async (req, res) => {
 });
 
 
+
+router.post('/redeem-bonus', authMiddleware, async (req, res) => {
+  const { user_id } = req.body;
+  if (!user_id) return res.json({ success: false, message: 'user_id required' });
+
+  // Get current bonus balance
+  const { data: user } = await supabase
+    .from('users').select('bonus_balance, balance').eq('id', user_id).single();
+  if (!user) return res.json({ success: false, message: 'User not found' });
+
+  const bonus = parseFloat(user.bonus_balance || 0);
+  if (bonus < 10) return res.json({ success: false, message: 'Minimum 10 USDT bonus required to redeem' });
+
+  // Add bonus to main balance + reset bonus to 0
+  const newBalance = parseFloat((parseFloat(user.balance || 0) + bonus).toFixed(6));
+
+  const { error: updateErr } = await supabase
+    .from('users')
+    .update({ bonus_balance: 0, balance: newBalance })
+    .eq('id', user_id);
+
+  if (updateErr) return res.json({ success: false, message: updateErr.message });
+
+  // Save redemption record
+  const { error: insertErr } = await supabase
+    .from('bonus_redemptions')
+    .insert([{ user_id, amount: bonus }]);
+
+  if (insertErr) console.error('Redemption record error:', insertErr.message);
+
+  // Create notification
+  await createNotification(
+    user_id, 'bonus_redeem', '🎁 Bonus Redeemed',
+    `${bonus.toFixed(4)} USDT bonus has been added to your main balance.`
+  );
+
+  console.log(`✅ Bonus redeemed: ${bonus} USDT for user ${user_id}`);
+  res.json({ success: true, message: 'Bonus redeemed successfully!', amount: bonus });
+});
+
+// Get redemption history
+router.get('/bonus-redemptions/:user_id', authMiddleware, async (req, res) => {
+  const { user_id } = req.params;
+  const { data, error } = await supabase
+    .from('bonus_redemptions')
+    .select('*')
+    .eq('user_id', user_id)
+    .order('redeemed_at', { ascending: false });
+
+  if (error) return res.json({ success: false, message: error.message });
+  res.json({ success: true, redemptions: data || [] });
+});
+
+
 router.get('/balances/:user_id', authMiddleware, async (req, res) => {
   const { user_id } = req.params;
   if (!user_id) return res.json({ success: false, message: 'User ID required' });
 
-  const { data: deposits,    error: depErr } = await supabase
-    .from('deposits').select('amount').eq('user_id', user_id).eq('status', 'confirmed');
-  const { data: exchanges,   error: exErr  } = await supabase
-    .from('exchanges').select('amount_from, amount_to, from_currency, to_currency')
+  
+  const { data: user, error } = await supabase
+    .from('users').select('balance').eq('id', user_id).single();
+
+  if (error || !user) return res.json({ success: false, message: 'User not found' });
+
+  
+  const { data: exchanges } = await supabase
+    .from('exchanges').select('amount_to, to_currency')
     .eq('user_id', user_id).in('status', ['pending', 'completed']);
-  const { data: withdrawals, error: wdErr  } = await supabase
-    .from('withdrawals').select('amount').eq('user_id', user_id).in('status', ['pending', 'confirmed', 'completed']);
 
-  if (depErr || exErr || wdErr) {
-    return res.json({ success: false, message: 'Failed to fetch balances' });
-  }
-
-  const totalDeposited = (deposits    || []).reduce((sum, d) => sum + parseFloat(d.amount), 0);
-  const usdtSpent      = (exchanges   || []).filter(e => e.from_currency === 'USDT').reduce((sum, e) => sum + parseFloat(e.amount_from), 0);
-  const totalWithdrawn = (withdrawals || []).reduce((sum, w) => sum + parseFloat(w.amount), 0);
-  const inrReceived    = (exchanges   || []).filter(e => e.to_currency   === 'INR' ).reduce((sum, e) => sum + parseFloat(e.amount_to),   0);
+  const inrReceived = (exchanges || [])
+    .filter(e => e.to_currency === 'INR')
+    .reduce((sum, e) => sum + parseFloat(e.amount_to), 0);
 
   res.json({
     success:      true,
-    usdt_balance: parseFloat((totalDeposited - usdtSpent - totalWithdrawn).toFixed(4)),
+    usdt_balance: parseFloat(parseFloat(user.balance || 0).toFixed(4)),
     inr_balance:  parseFloat(inrReceived.toFixed(2)),
   });
 });
@@ -99,6 +152,30 @@ router.get('/orders/:user_id', authMiddleware, async (req, res) => {
   let   { data: exchanges,   error: exErr   } = await supabase.from('exchanges').select('*').eq('user_id', user_id).order('created_at', { ascending: false });
   let   { data: withdrawals, error: withErr } = await supabase.from('withdrawals').select('*').eq('user_id', user_id).order('created_at', { ascending: false });
 
+  // ✅ Fetch referral bonuses received
+  const { data: referralBonuses, error: refErr } = await supabase
+    .from('referrals')
+    .select('id, user_id, bonus_amount, bonus_paid, created_at')
+    .eq('referred_by', user_id)
+    .gt('bonus_amount', 0)
+    .order('created_at', { ascending: false });
+
+  // ✅ Fetch referred user names
+  let bonusWithNames = [];
+  if (referralBonuses && referralBonuses.length > 0) {
+    const memberIds = referralBonuses.map(r => r.user_id);
+    const { data: memberUsers } = await supabase
+      .from('users').select('id, name').in('id', memberIds);
+
+    bonusWithNames = referralBonuses.map(r => {
+      const member = (memberUsers || []).find(u => u.id === r.user_id);
+      return {
+        ...r,
+        member_name: member?.name || 'Unknown',
+      };
+    });
+  }
+
   if (withdrawals && Array.isArray(withdrawals)) {
     withdrawals = withdrawals.map(w => ({
       ...w,
@@ -116,9 +193,9 @@ router.get('/orders/:user_id', authMiddleware, async (req, res) => {
   }
 
   if (depErr || exErr || withErr) return res.json({ success: false, message: 'Failed to fetch orders' });
-  res.json({ success: true, deposits, exchanges, withdrawals });
-});
 
+  res.json({ success: true, deposits, exchanges, withdrawals, referral_bonuses: bonusWithNames });
+});
 
 router.post('/bank-card', authMiddleware, async (req, res) => {
   const { user_id, card_number, card_holder, bank_name, ifsc_code } = req.body;
